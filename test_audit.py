@@ -1,0 +1,189 @@
+import contextlib
+import io
+import json
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+import audit
+
+
+SCRIPT = Path(__file__).with_name("audit.py")
+
+
+def html(body="", title="Test page", extra=None):
+    head = f"<title>{title}</title>" if title is not None else ""
+    return 200, {"Content-Type": "text/html; charset=utf-8", **(extra or {})}, f"{head}{body}"
+
+
+@contextlib.contextmanager
+def site(pages):
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(self.path)
+            code, headers, body = pages.get(self.path, (404, {}, "Not found"))
+            self.send_response(code)
+            for name, value in headers.items():
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(body.encode("utf-8"))
+
+        def log_message(self, *_):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        worker.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}/", requests
+        finally:
+            server.shutdown()
+            worker.join()
+
+
+class AuditTests(unittest.TestCase):
+    def test_crawl_groups_shared_broken_destination_and_reports_signals(self):
+        fixtures = {
+            "/": html('<a href="/bad">Apply</a><a href="/contact">Contact</a><a href="/hidden">Hidden</a>'
+                      '<a href="/canonical">Canonical</a><a href="/untitled">Untitled</a>', "Home"),
+            "/contact": html('<a href="/broken-alias">Admissions</a>', "Contact"),
+            "/hidden": html('<meta name="robots" content="noindex,follow">', "Hidden"),
+            "/canonical": html('<link rel="canonical" href="/contact">', "Contact"),
+            "/untitled": html(title=None),
+            "/broken-alias": (301, {"Location": "/bad"}, ""),
+        }
+        with site(fixtures) as (url, _):
+            pages, count, reason = audit.Crawler(url).crawl(url, [], 20, lambda _: None)
+        self.assertEqual(count, 7)
+        self.assertEqual(reason, "Discovered queue exhausted")
+        findings = audit.findings_for(pages)
+        self.assertEqual(len(findings), 5)
+        broken = findings[0]
+        self.assertEqual(broken["rule"], "broken_destination")
+        self.assertEqual(set(broken["urls"]), {url + "bad", url, url + "contact"})
+        self.assertEqual({item["rule"] for item in findings}, {
+            "broken_destination", "noindex", "alternate_canonical", "missing_title", "call_link_review",
+        })
+
+    def test_robots_rules_support_precedence_wildcards_and_agent_groups(self):
+        policy = audit.parse_robots("""User-agent: Other
+Disallow:
+User-agent: *
+Disallow: /blocked
+Allow: /blocked/help
+Disallow: /*.pdf$
+Disallow: /caf%C3%A9
+Disallow: /private
+""")
+        origin = "https://example.test"
+        for path in ("/blocked", "/a/b.pdf", "/café", "/%70rivate"):
+            self.assertFalse(policy.permits(origin + path), path)
+        for path in ("/blocked/help", "/guide.pdf/more", "/public"):
+            self.assertTrue(policy.permits(origin + path), path)
+        specific = audit.parse_robots("User-agent: *\nDisallow: /all\nUser-agent: SiteEvidenceAudit\nAllow: /all\n")
+        self.assertTrue(specific.permits(origin + "/all"))
+
+    def test_crawl_never_requests_disallowed_links_or_external_redirect(self):
+        with site({}) as (external, external_requests):
+            with site({
+                "/robots.txt": (200, {"Content-Type": "text/plain"}, "User-agent: *\nDisallow: /locked\n"),
+                "/": html(f'<a href="/locked">Locked</a><a href="/jump">Jump</a>'
+                          f'<a href="{external}">External</a><a href="/url?x=y">Query</a>'
+                          '<a href="/unsubscribe">Action</a><a href="tel:12345">Call</a>'),
+                "/jump": (302, {"Location": external}, ""),
+            }) as (url, requests):
+                pages, _, _ = audit.Crawler(url).crawl(url, [], 20, lambda _: None)
+        self.assertEqual(requests, ["/robots.txt", "/", "/jump"])
+        self.assertEqual(external_requests, [])
+        self.assertEqual(pages[0].call_links, 1)
+        self.assertEqual({page.state for page in pages}, {"html", "robots", "redirect_unchecked"})
+
+    def test_explicit_priority_and_url_limit(self):
+        with site({
+            "/": html('<a href="/news">News</a><a href="/contact">Contact</a>'),
+            "/chosen": html(title="Chosen"),
+        }) as (url, requests):
+            _, discovered, reason = audit.Crawler(url).crawl(url, [url + "chosen"], 2, lambda _: None)
+        self.assertEqual(requests, ["/robots.txt", "/", "/chosen"])
+        self.assertEqual(discovered, 4)
+        self.assertEqual(reason, "URL limit reached")
+
+    def test_rate_limit_retains_partial_audit(self):
+        with site({
+            "/": html('<a href="/admissions">First</a><a href="/news">Second</a>'),
+            "/admissions": (429, {}, "Slow down"),
+        }) as (url, requests):
+            pages, _, reason = audit.Crawler(url).crawl(url, [], 20, lambda _: None)
+        self.assertEqual(requests, ["/robots.txt", "/", "/admissions"])
+        self.assertEqual(len(pages), 2)
+        self.assertEqual(reason, "Server rate limit (HTTP 429)")
+        self.assertEqual(audit.findings_for(pages), [])
+
+    def test_redirect_loop_is_flagged_and_linked_duplicate_title_is_grouped(self):
+        with site({
+            "/": html('<a href="/loop">Loop</a><a href="/duplicate">Duplicate</a>', "Repeated"),
+            "/duplicate": html(title="repeated"),
+            "/loop": (302, {"Location": "/loop"}, ""),
+        }) as (url, _):
+            pages, _, _ = audit.Crawler(url).crawl(url, [], 20, lambda _: None)
+        self.assertEqual([item["rule"] for item in audit.findings_for(pages)], ["redirect_loop", "duplicate_title"])
+
+    def test_redirected_internal_link_changes_path_and_ignores_trailing_slash(self):
+        with site({
+            "/": html('<a href="/location/city">City</a><a href="/admissions">Admissions</a>', "Home"),
+            "/location/city": (301, {"Location": "/locations/"}, ""),
+            "/locations/": html(title="Locations"),
+            "/admissions": (301, {"Location": "/admissions/"}, ""),
+            "/admissions/": html('<a href="tel:12345">Call</a>', "Admissions"),
+        }) as (url, _):
+            pages, _, _ = audit.Crawler(url).crawl(url, [], 20, lambda _: None)
+        finding, = audit.findings_for(pages)
+        self.assertEqual(finding["rule"], "redirected_link")
+        self.assertEqual(finding["urls"], [url + "location/city", url + "locations/", url])
+
+    def test_header_noindex_has_correct_crawler_scope(self):
+        self.assertFalse(audit.noindex_directives(["otherbot: noindex, nofollow"], []))
+        self.assertTrue(audit.noindex_directives(["otherbot: noindex, googlebot: noindex"], []))
+        self.assertTrue(audit.noindex_directives(["noindex"], []))
+
+    def test_menu_retries_and_accepts_all_presets(self):
+        for answer, expected in [("", 20), ("2", 50), ("3", 100), ("4", 200)]:
+            with patch("builtins.input", side_effect=["9", answer]), contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(audit.choose_limit(), expected)
+                self.assertIn("Choose 1, 2, 3, or 4.", output.getvalue())
+
+    def test_cli_success_writes_two_reports_and_summarizes_counts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with site({"/": html('<a href="/bad">Apply</a>', "Home")}) as (url, _):
+                process = subprocess.run([sys.executable, str(SCRIPT), url, "--max-pages", "20",
+                                          "--output-dir", directory], capture_output=True, text=True, timeout=10)
+            self.assertEqual(process.returncode, 0, process.stderr)
+            self.assertIn("1 finding (1 high, 0 medium, 0 low confidence)", process.stdout)
+            report_path, = Path(directory).glob("*/audit.json")
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(report["summary"]["html_analyzed"], 1)
+            self.assertEqual(report["summary"]["considered"], 2)
+            self.assertIn("Internal link resolves to HTTP 404", report_path.with_name("report.md").read_text(encoding="utf-8"))
+
+    def test_cli_unavailable_robots_outputs_partial_report_and_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with site({"/robots.txt": (503, {}, "Unavailable")}) as (url, requests):
+                process = subprocess.run([sys.executable, str(SCRIPT), url, "--max-pages", "20",
+                                          "--output-dir", directory], capture_output=True, text=True, timeout=10)
+            self.assertEqual(process.returncode, 1)
+            self.assertEqual(requests, ["/robots.txt"])
+            self.assertIn("No HTML pages were analyzed", process.stdout)
+            report_path, = Path(directory).glob("*/audit.json")
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(report["pages"][0]["detail"], "robots.txt returned HTTP 503")
+
+
+if __name__ == "__main__":
+    unittest.main()
