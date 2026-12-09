@@ -1,4 +1,5 @@
 import contextlib
+import gzip
 import io
 import json
 import subprocess
@@ -33,7 +34,7 @@ def site(pages):
             for name, value in headers.items():
                 self.send_header(name, value)
             self.end_headers()
-            self.wfile.write(body.encode("utf-8"))
+            self.wfile.write(body.encode("utf-8") if isinstance(body, str) else body)
 
         def log_message(self, *_):
             pass
@@ -115,6 +116,54 @@ Disallow: /private
         self.assertEqual(discovered, 4)
         self.assertEqual(reason, "URL limit reached")
 
+    def test_priority_link_uses_its_text_and_records_its_html_section(self):
+        with site({
+            "/": html('<main><a href="/first">News</a></main><nav>'
+                      '<a href="/z"><span>Book</span> <strong>Admissions</strong></a>'
+                      '<a href="/x" aria-label="Insurance details"><svg></svg></a></nav>'
+                      '<footer><a href="/z"><img alt="Visit us"></a></footer>', "Home"),
+            "/z": html(title="Priority"),
+        }) as (url, requests):
+            pages, _, _ = audit.Crawler(url).crawl(url, [], 2, lambda _: None)
+        self.assertEqual(requests, ["/robots.txt", "/", "/z"])
+        self.assertEqual(pages[0].link_context, [
+            {"url": url + "first", "text": "News", "section": "main"},
+            {"url": url + "z", "text": "Book Admissions", "section": "nav"},
+            {"url": url + "x", "text": "Insurance details", "section": "nav"},
+            {"url": url + "z", "text": "Visit us", "section": "footer"},
+        ])
+
+    def test_sitemap_discovery_respects_page_budget_and_explicit_priority(self):
+        with site({
+            "/": html('<a href="/news">News</a>', "Home"),
+            "/chosen": html(title="Chosen"),
+            "/treatment-archive": html(title="Treatment archive"),
+        }) as (url, requests):
+            sitemap = audit.SitemapSample(sources={url + "unrelated": {url + "map.xml"},
+                                                   url + "treatment-archive": {url + "map.xml"}})
+            pages, _, reason = audit.Crawler(url).crawl(url, [url + "chosen"], 3, lambda _: None, sitemap)
+        self.assertEqual(requests, ["/robots.txt", "/", "/chosen", "/treatment-archive"])
+        self.assertEqual(len(pages), 3)
+        self.assertEqual(reason, "URL limit reached")
+
+    def test_sitemap_retries_unreachable_http_address_over_https(self):
+        home = "https://example.test/"
+        advertised, secure = "http://example.test/sitemap.xml", home + "sitemap.xml"
+        crawler = audit.Crawler(home)
+        with patch.object(crawler, "robots", return_value=audit.RobotsPolicy(sitemaps=[advertised])), patch.object(
+            crawler, "read_sitemap", side_effect=[
+                ({"requested_url": advertised, "final_url": advertised, "status": None,
+                  "result": "Sitemap could not be read (timed out)"}, []),
+                ({"requested_url": secure, "final_url": secure, "status": 200,
+                  "result": "Sitemap read"}, [home + "contact"]),
+            ],
+        ) as read:
+            sample = crawler.discover_sitemap(home)
+        self.assertEqual([call.args[0] for call in read.call_args_list], [advertised, secure])
+        self.assertEqual(sample.sources, {home + "contact": {secure}})
+        self.assertEqual(sample.documents[0]["requested_url"], advertised)
+        self.assertTrue(sample.documents[0]["retried_over_https"])
+
     def test_rate_limit_retains_partial_audit(self):
         with site({
             "/": html('<a href="/admissions">First</a><a href="/news">Second</a>'),
@@ -194,6 +243,8 @@ Disallow: /private
             page("missing", state="http_error", status=404),
             page("old", destination="new", state="html", status=200, title="New",
                  redirects=[hop(301, "old", "new")]),
+            page("old-program", destination="program", state="html", status=200, title="Program",
+                 redirects=[hop(301, "old-program", "program")]),
             page("loop", state="redirect_loop", status=302, redirects=[hop(302, "loop", "loop")]),
             page("outage", state="http_error", status=503),
             page("hidden", state="html", status=200, title="Hidden", noindex=["meta robots: noindex"]),
@@ -202,7 +253,7 @@ Disallow: /private
             page("similar", state="html", status=200, title="Same title"),
             page("contact", state="html", status=200, title="Contact"),
         ]
-        findings = audit.findings_for(pages)
+        findings = audit.findings_for(pages, {origin + "old-program": {origin + "sitemap.xml"}})
         self.assertEqual({finding["rule"] for finding in findings}, set(audit.REVIEW_GUIDE))
         report = audit.markdown_report({
             "site": origin, "started_utc": "example run", "findings": findings,
@@ -225,6 +276,51 @@ Disallow: /private
         self.assertIn("**Title shared by these pages**\n  - Same title", report)
         self.assertIn(f"HTTP 302 · {origin}loop → {origin}loop", report)
         self.assertIn("Page read successfully", report)
+
+    def test_cli_cross_checks_declared_sitemap_and_groups_shared_evidence(self):
+        with tempfile.TemporaryDirectory() as directory, site({}) as (external, external_requests):
+            fixtures = {
+                "/": html('<main><a href="/old">Austin Outpatient</a><a href="/lost">Get Help</a></main>', "Home"),
+                "/old": (301, {"Location": "/locations/"}, ""),
+                "/locations/": html(title="Locations"),
+                "/archive/": (301, {"Location": "/locations/"}, ""),
+                "/alternative": html('<link rel="canonical" href="/locations/">', "Alternative"),
+                "/hidden": html('<meta name="robots" content="noindex">', "Hidden"),
+            }
+            with site(fixtures) as (url, requests):
+                fixtures["/robots.txt"] = (200, {}, f"User-agent: *\nSitemap: {url}index.xml\n")
+                fixtures["/index.xml"] = (200, {}, '<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+                                           f'<sitemap><loc>{url}pages.xml.gz</loc></sitemap>'
+                                           f'<sitemap><loc>{external}sitemap.xml</loc></sitemap></sitemapindex>')
+                entries = "".join(f"<url><loc>{url}{path}</loc></url>"
+                                  for path in ("old", "lost", "archive/", "alternative", "hidden"))
+                xml = f'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">{entries}</urlset>'
+                fixtures["/pages.xml.gz"] = (200, {}, gzip.compress(xml.encode()))
+                process = subprocess.run([sys.executable, str(SCRIPT), url, "--max-pages", "20",
+                                          "--output-dir", directory], capture_output=True, text=True, timeout=12)
+            self.assertEqual(process.returncode, 0, process.stderr)
+            self.assertEqual(external_requests, [])
+            self.assertNotIn("/sitemap.xml", requests)
+            report_path, = Path(directory).glob("*/audit.json")
+            report = json.loads(report_path.read_text())
+            self.assertEqual(report["sitemap"]["urls_considered"], 5)
+            self.assertEqual([doc["result"] for doc in report["sitemap"]["documents"]],
+                             ["Sitemap index read", "Sitemap read"])
+            findings = {finding["rule"]: finding for finding in report["findings"]}
+            self.assertEqual(len(findings), len(report["findings"]))
+            self.assertEqual(set(findings), {"redirected_link", "sitemap_redirect", "broken_destination",
+                                             "alternate_canonical", "noindex"})
+            redirect = findings["redirected_link"]
+            self.assertEqual(redirect["link_examples"], [{"linked_url": url + "old", "source_page": url,
+                                                           "text": "Austin Outpatient", "section": "main"}])
+            self.assertEqual(redirect["redirect"]["final_url"], url + "locations/")
+            for rule, path in {"redirected_link": "old", "sitemap_redirect": "archive/", "broken_destination": "lost",
+                               "alternate_canonical": "alternative", "noindex": "hidden"}.items():
+                self.assertEqual(findings[rule]["sitemap_entries"], [{"url": url + path, "sitemaps": [url + "pages.xml.gz"]}])
+            markdown = report_path.with_name("report.md").read_text(encoding="utf-8")
+            self.assertIn(f"“Austin Outpatient” on {url} (main) → {url}old", markdown)
+            self.assertIn(f"{url}old listed in {url}pages.xml.gz", markdown)
+            self.assertIn("## Sitemap coverage", markdown)
 
     def test_menu_retries_and_accepts_all_presets(self):
         for answer, expected in [("", 20), ("2", 50), ("3", 100), ("4", 200)]:
