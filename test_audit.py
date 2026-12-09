@@ -148,6 +148,33 @@ Disallow: /private
         self.assertEqual(finding["rule"], "redirected_link")
         self.assertEqual(finding["urls"], [url + "location/city", url + "locations/", url])
 
+    def test_cli_redirect_report_separates_link_destination_and_source_pages(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with site({
+                "/": html('<a href="/location/city">City</a><a href="/program">Program</a>', "Home"),
+                "/program": html('<a href="/location/city">City</a>', "Program"),
+                "/location/city": (301, {"Location": "/regional/"}, ""),
+                "/regional/": (302, {"Location": "/locations/"}, ""),
+                "/locations/": html(title="Locations"),
+            }) as (url, _):
+                process = subprocess.run([sys.executable, str(SCRIPT), url, "--max-pages", "20",
+                                          "--output-dir", directory], capture_output=True, text=True, timeout=10,
+                                         )
+            self.assertEqual(process.returncode, 0, process.stderr)
+            report_path, = Path(directory).glob("*/audit.json")
+            finding, = json.loads(report_path.read_text(encoding="utf-8"))["findings"]
+            redirect = finding["redirect"]
+            self.assertEqual(redirect["linked_url"], url + "location/city")
+            self.assertEqual(redirect["final_url"], url + "locations/")
+            self.assertEqual(redirect["source_pages"], [url, url + "program"])
+            self.assertEqual(redirect["final_status"], 200)
+            report = report_path.with_name("report.md").read_text(encoding="utf-8")
+            self.assertIn(f"**Linked URL** {url}location/city", report)
+            self.assertIn(f"**Final destination** {url}locations/", report)
+            self.assertIn("**HTTP status sequence** 301 → 302 → 200", report)
+            self.assertIn(f"**Pages containing the link in this crawl**\n  - {url}\n  - {url}program", report)
+            self.assertIn("**What to verify**", report)
+
     def test_header_noindex_has_correct_crawler_scope(self):
         self.assertFalse(audit.noindex_directives(["otherbot: noindex, nofollow"], []))
         self.assertTrue(audit.noindex_directives(["otherbot: noindex, googlebot: noindex"], []))
