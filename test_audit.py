@@ -180,6 +180,52 @@ Disallow: /private
         self.assertTrue(audit.noindex_directives(["otherbot: noindex, googlebot: noindex"], []))
         self.assertTrue(audit.noindex_directives(["noindex"], []))
 
+    def test_every_finding_has_an_explanation_evidence_and_manual_check(self):
+        origin = "https://example.test/"
+
+        def page(path, **details):
+            return audit.Page(origin + path, origin + details.pop("destination", path), **details)
+
+        def hop(status, start, destination):
+            return {"status": status, "from": origin + start, "to": origin + destination}
+
+        pages = [
+            page("", state="html", status=200, title="Same title", links=[origin + "missing", origin + "old"]),
+            page("missing", state="http_error", status=404),
+            page("old", destination="new", state="html", status=200, title="New",
+                 redirects=[hop(301, "old", "new")]),
+            page("loop", state="redirect_loop", status=302, redirects=[hop(302, "loop", "loop")]),
+            page("outage", state="http_error", status=503),
+            page("hidden", state="html", status=200, title="Hidden", noindex=["meta robots: noindex"]),
+            page("alternative", state="html", status=200, canonicals=[origin + "new"]),
+            page("untitled", state="html", status=200),
+            page("similar", state="html", status=200, title="Same title"),
+            page("contact", state="html", status=200, title="Contact"),
+        ]
+        findings = audit.findings_for(pages)
+        self.assertEqual({finding["rule"] for finding in findings}, set(audit.REVIEW_GUIDE))
+        report = audit.markdown_report({
+            "site": origin, "started_utc": "example run", "findings": findings,
+            "pages": [audit.asdict(p) for p in pages], "summary": {
+                "confidence": {level: 0 for level in audit.CONFIDENCE},
+                "discovered": len(pages), "considered": len(pages), "limit": 20, "html_analyzed": 6,
+                "duplicate_destinations": 0, "stop_reason": "Discovered queue exhausted",
+            },
+        })
+        for finding in findings:
+            with self.subTest(rule=finding["rule"]):
+                review = finding["review"]
+                section = report.split(f"### {finding['id']} · ", 1)[1].split("\n##", 1)[0]
+                self.assertTrue(section.startswith(review["title"]))
+                for label in ("What happened", "Why it might matter", "What to verify", "What to do next"):
+                    self.assertIn(f"**{label}**", section)
+                self.assertIn(finding["urls"][0], section)
+        self.assertIn(f"**Unavailable address** {origin}missing", report)
+        self.assertIn(f"**Preferred addresses declared in the HTML**\n  - {origin}new", report)
+        self.assertIn("**Title shared by these pages**\n  - Same title", report)
+        self.assertIn(f"HTTP 302 · {origin}loop → {origin}loop", report)
+        self.assertIn("Page read successfully", report)
+
     def test_menu_retries_and_accepts_all_presets(self):
         for answer, expected in [("", 20), ("2", 50), ("3", 100), ("4", 200)]:
             with patch("builtins.input", side_effect=["9", answer]), contextlib.redirect_stdout(io.StringIO()) as output:
@@ -197,7 +243,10 @@ Disallow: /private
             report = json.loads(report_path.read_text(encoding="utf-8"))
             self.assertEqual(report["summary"]["html_analyzed"], 1)
             self.assertEqual(report["summary"]["considered"], 2)
-            self.assertIn("Internal link resolves to HTTP 404", report_path.with_name("report.md").read_text(encoding="utf-8"))
+            self.assertEqual(report["findings"][0]["summary"], "Internal link resolves to HTTP 404")
+            markdown = report_path.with_name("report.md").read_text(encoding="utf-8")
+            self.assertIn("**HTTP status** 404", markdown)
+            self.assertIn("**Pages containing the link in this crawl**", markdown)
 
     def test_cli_unavailable_robots_outputs_partial_report_and_fails(self):
         with tempfile.TemporaryDirectory() as directory:
