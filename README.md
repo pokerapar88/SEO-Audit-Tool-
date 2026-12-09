@@ -1,2 +1,69 @@
 # SEO-Audit-Tool-
+
 A reusable Python CLI for auditing public websites, with configurable crawl limits and Markdown and JSON reports that document SEO findings by URL.
+
+This command-line tool collects SEO evidence from a bounded sample of public pages. Built with OpenAI Codex. Use the report to verify findings and prioritize the barriers most likely to affect calls and admissions.
+
+## Run on Windows
+
+1. Install Python 3.10 or later, then extract the ZIP.
+2. Open PowerShell in the extracted `elev8-seo-audit` folder and check Python with `py --version`. If your installation uses the `python` command, substitute it in the examples.
+3. Run the script, enter a public website URL, and select a crawl limit. Press Enter for the default of 20.
+
+```powershell
+py .\audit.py
+```
+
+Use `--max-pages` to repeat a run without the menu. Each `--priority` value places a known page in the queue before links the crawler discovers.
+
+```powershell
+py .\audit.py 'https://www.lastresortrecovery.com/' --max-pages 20 --priority /levels-of-care/iop/ --priority /levels-of-care/inpatient/ --priority /locations/ --priority /admissions/insurance-options/ --priority /admissions/
+```
+
+To demonstrate the interactive menu with the same priority pages, remove `--max-pages 20`. To check that the workflow runs on a second site, change the URL and choose priority paths for that site.
+
+```powershell
+py .\audit.py 'https://forahealth.org/' --max-pages 20 --priority /adults-get-started/ --priority /outpatient/
+```
+
+Each run shows four progress stages followed by coverage and finding counts by confidence. Open the path printed after `Results` for `report.md` and `audit.json`. Under `output`, each run gets its own directory. A crawl with no analyzed HTML still writes those files and returns exit code 1. Check coverage for the reason.
+
+## What the script checks
+
+- HTTP responses and redirect loops, including grouped links to the same broken destination.
+- Robots meta tags, `X-Robots-Tag`, declared canonicals, and missing or shared titles in the returned HTML.
+- The presence of `tel:` links in returned HTML on contact and admissions paths. Treat an absent link as a candidate for mobile review.
+
+The limit applies to URLs considered from the queue, including failed or disallowed pages. Redirects may add HTTP requests. The crawler uses sequential reads and respects crawl exclusions, the site's `robots.txt`, and in-scope redirects. The sample covers URLs connected through plain HTML links and explicitly supplied priority paths. JavaScript-rendered content, off-site links, query URLs, and actual Google indexing require separate checks. Verify GEO by observing the public answer surfaces. Use Semrush as optional context for search demand. Runtime requires Python and network access to the target site.
+
+## Review the output
+
+1. **Shortlist.** Read the coverage table and pick candidates on treatment, location, insurance, and admissions pages. Use each finding's ID, original URL, and reported evidence.
+2. **Reproduce.** Open the page in a browser and record what you observe. Verify enough candidates to support all five findings in the memo.
+
+| Finding | Manual check |
+| --- | --- |
+| Broken link | Open the source page, locate the link, and follow it if it is a normal page link. In Chrome DevTools **Network → Headers**, check the final URL and HTTP status of the document request. |
+| Indexability signal | Inspect the document response for `X-Robots-Tag`, a robots meta tag, or the declared canonical. Record the actual directive and determine whether the page is intended to appear in search. Actual index status can be checked with Search Console access. |
+| Content or call link | Check the rendered mobile view. Inspect a call link in **Elements** without activating it. If the button appears after rendering, correct the raw-HTML finding. |
+| AI answers | Record the exact service-and-location query, platform, date, location if known, and relevant citations or answer text. Record whether an answer appeared at all. Verify its claims against the site's public pages. |
+
+Use public information only. Leave forms, call links, chats, and contact actions untouched. See [Chrome DevTools Network](https://developer.chrome.com/docs/devtools/network/) and [Google Search Central on `noindex`](https://developers.google.com/search/docs/crawling-indexing/block-indexing).
+
+3. **Save your review.** Create `manual-review.md` beside the run's reports. Keep one row per finding, including the date and time zone. Use **Confirmed**, **Corrected**, **Dismissed**, or **Inconclusive**. Give a manual GEO observation an ID such as `GEO-01`. Add screenshots under `evidence/` as needed.
+
+| ID | URL or exact query | Method | Observed evidence | Status | Likely effect and first validation | Evidence file |
+| --- | --- | --- | --- | --- | --- | --- |
+| F-004 *(illustrative)* | `https://center.example/treatment` | Chrome mobile viewport and Network | The Admissions link opened `/start`, which returned HTTP 404 | Confirmed | Interrupts the path to admissions. Check organic clicks and attributable call outcomes for the affected page. | `evidence/F-004.png` |
+
+If using Semrush, capture the database, retrieval date, query, ranking URL, and metric. Label estimated volume and traffic as such. Rank the findings by likely effect on inquiries and admissions. Actual call counts, qualified inquiries, and admissions require the facility's measurement data.
+
+4. **Draft the memo.** Give the AI reviewer `audit.json`, `manual-review.md`, and the instructions in [review_prompt.md](review_prompt.md). Check its proposed ranking and evidence. In the recording, show one finding moving from the terminal to the browser and into the review log. Explain your first measurement check and any real correction you made to the AI's work.
+
+## Verify the workflow
+
+```powershell
+py -m unittest -v
+```
+
+The tests run a local HTTP fixture, including successful runs and incomplete crawls. No third-party Python packages or service credentials are required.
