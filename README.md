@@ -6,13 +6,24 @@ This command-line tool collects SEO evidence from a bounded sample of public pag
 
 ## Run on Windows
 
-1. Install Python 3.10 or later, then extract the ZIP.
-2. Open PowerShell in the extracted `elev8-seo-audit` folder and check Python with `py --version`. If your installation uses the `python` command, substitute it in the examples.
-3. Run the script, enter a public website URL, and select a crawl limit. Press Enter for the default of 20.
+1. Install Python 3.10 or later and extract the ZIP. In File Explorer, open the folder that directly contains `audit.py`. In the assessment ZIP, that folder is named `elev8-seo-audit`.
+2. Click File Explorer’s address bar, type `powershell`, and press Enter. PowerShell opens in that folder.
+
+If PowerShell is already open, copy the folder path from File Explorer and use it in place of this example. Keep the quotes around the path.
 
 ```powershell
+Set-Location -LiteralPath 'C:\Users\YourName\Downloads\Elev8_SEO_Audit_Workflow\elev8-seo-audit'
+```
+
+Check that `audit.py` is in the current folder, then start the script.
+
+```powershell
+Get-Item .\audit.py
+py --version
 py .\audit.py
 ```
+
+If `py` is unavailable, try `python --version` and `python .\audit.py`. When the script starts, enter the public website URL and select a crawl limit. Press Enter for the default of 20.
 
 Use `--max-pages` to repeat a run without the menu. Each `--priority` value places a known page in the queue before links the crawler discovers.
 
