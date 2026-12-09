@@ -41,11 +41,12 @@ Each run shows four progress stages followed by coverage and finding counts by c
 
 ## What the script checks
 
-- HTTP responses and redirect loops, including grouped links to the same broken destination.
+- HTTP responses and redirects, including grouped links to the same broken destination. Reports show the link text, source page, destination, and HTML section when available.
+- A sitemap cross-check for sampled addresses that fail, redirect, contain `noindex`, or declare a different preferred address.
 - Robots meta tags, `X-Robots-Tag`, declared canonicals, and missing or shared titles in the returned HTML.
 - The presence of `tel:` links in returned HTML on contact and admissions paths. Treat an absent link as a candidate for mobile review.
 
-The limit applies to URLs considered from the queue, including failed or disallowed pages. Redirects may add HTTP requests. The crawler uses sequential reads and respects crawl exclusions, the site's `robots.txt`, and in-scope redirects. The sample covers URLs connected through plain HTML links and explicitly supplied priority paths. JavaScript-rendered content, off-site links, query URLs, and actual Google indexing require separate checks. Verify GEO by observing the public answer surfaces. Use Semrush as optional context for search demand. Runtime requires Python and network access to the target site.
+The limit applies to URLs considered from the queue, including failed or disallowed pages. Redirects may add HTTP requests. The crawler uses sequential reads and respects crawl exclusions, the site's `robots.txt`, and in-scope redirects. The crawl starts with the initial URL and any `--priority` pages. It uses link text and URL paths to recognize destinations such as treatments, locations, and admissions. The script reads up to eight same-site sitemap documents, including sitemap indexes and compressed XML, and adds a small selection of listed addresses within the same page budget. The report shows how many listed addresses were checked. JavaScript-rendered content, off-site links, query URLs, and actual Google indexing require separate checks. Verify GEO by observing the public answer surfaces. Use Semrush as optional context for search demand. Runtime requires Python and network access to the target site.
 
 ## Review the output
 
@@ -55,6 +56,7 @@ The limit applies to URLs considered from the queue, including failed or disallo
 | Finding | Manual check |
 | --- | --- |
 | Broken link | Open the source page, locate the link, and follow it if it is a normal page link. In Chrome DevTools **Network → Headers**, check the final URL and HTTP status of the document request. |
+| Sitemap entry | Check the listed address, its HTTP result, and any declared preferred address. If a page permanently moved, confirm the replacement is the preferred page before changing the sitemap. |
 | Indexability signal | Inspect the document response for `X-Robots-Tag`, a robots meta tag, or the declared canonical. Record the actual directive and determine whether the page is intended to appear in search. Actual index status can be checked with Search Console access. |
 | Content or call link | Check the rendered mobile view. Inspect a call link in **Elements** without activating it. If the button appears after rendering, correct the raw-HTML finding. |
 | AI answers | Record the exact service-and-location query, platform, date, location if known, and relevant citations or answer text. Record whether an answer appeared at all. Verify its claims against the site's public pages. |
