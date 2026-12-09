@@ -381,9 +381,9 @@ def findings_for(pages):
         if page.state == "html":
             preferred.setdefault(page.final_url, page)
 
-    def add(rule, confidence, summary, urls, evidence, action):
+    def add(rule, confidence, summary, urls, evidence, action, **details):
         findings.append(dict(rule=rule, confidence=confidence, summary=summary,
-                             urls=urls, evidence=evidence, suggested_action=action))
+                             urls=urls, evidence=evidence, suggested_action=action, **details))
 
     broken = defaultdict(set)
     for page in pages:
@@ -396,7 +396,9 @@ def findings_for(pages):
             evidence.extend(f"Internal link observed on {source}" for source in sources)
             add("redirected_link", "medium", "Internal link redirects to a different page path",
                 list(dict.fromkeys([page.url, page.final_url, *sources])), evidence,
-                "Check that the destination matches the link's purpose. Link to it directly if it does.")
+                "Check the link text and surrounding content on the source pages. If the final page fulfills the same purpose, link to it directly where practical. Otherwise, send visitors to the page they expect.",
+                redirect={"linked_url": page.url, "final_url": page.final_url, "final_status": page.status,
+                          "source_pages": sources, "hops": page.redirects})
         elif page.state == "redirect_loop":
             add("redirect_loop", "high", "Redirect loop observed", [page.url], page.redirects,
                 "Fix the redirects so the link resolves to a working page.")
@@ -460,16 +462,37 @@ def markdown_report(report):
              f"- {summary['discovered']} discovered, {summary['considered']}/{summary['limit']} considered, {summary['html_analyzed']} unique HTML pages analyzed.",
              f"- Extra URLs resolving to an already counted HTML page: {summary['duplicate_destinations']}",
              f"- Crawl ended: {inline(summary['stop_reason'])}", "",
-             "Confidence describes the automated evidence. Verify the shortlisted findings and rank their likely impact on calls and admissions separately.",
+             "Treat findings as candidates for review. Redirect entries cover sampled internal links that change path and reach a working HTML page. The HTTP route is observed. Whether it needs a change depends on what visitors expect from the link.",
+             "",
+             "Rank the verified findings by their likely impact on calls and admissions separately.",
              "", "## Findings", ""]
     if not report["findings"]:
         lines.extend(["No findings from the checks that completed. See coverage below.", ""])
     for finding in report["findings"]:
         lines.extend([f"### {finding['id']} · {inline(finding['summary'])}", "",
-                      f"- Confidence: {finding['confidence']}",
-                      *(f"- URL: {inline(url)}" for url in finding["urls"]),
-                      *(f"- Evidence: {inline(item)}" for item in finding["evidence"]),
-                      f"- Suggested next check or fix: {inline(finding['suggested_action'])}", ""])
+                      f"- **Review confidence** {finding['confidence']}"])
+        if redirect := finding.get("redirect"):
+            hops = redirect["hops"]
+            statuses = " → ".join(str(status) for status in [*(hop["status"] for hop in hops), redirect["final_status"]])
+            lines.extend([
+                f"- **Linked URL** {inline(redirect['linked_url'])}",
+                f"- **Final destination** {inline(redirect['final_url'])}",
+                f"- **HTTP status sequence** {statuses}",
+            ])
+            if len(hops) > 1:
+                lines.extend(["- **Intermediate destinations**", *(f"  - {inline(hop['to'])}" for hop in hops[:-1])])
+            lines.extend([
+                "- **Pages containing the link in this crawl**",
+                *(f"  - {inline(url)}" for url in redirect["source_pages"]),
+                "- **What to verify** Open a source page, read the link text in context, and check whether the final page gives visitors what the link promises.",
+                "- **If the destination fits** Treat the redirect as expected. Link to the final page directly where practical.",
+                "- **If the destination misses the intent** Update the link to the right page or restore the page visitors expect.",
+                "",
+            ])
+        else:
+            lines.extend([*(f"- URL: {inline(url)}" for url in finding["urls"]),
+                          *(f"- Evidence: {inline(item)}" for item in finding["evidence"]),
+                          f"- Suggested next check or fix: {inline(finding['suggested_action'])}", ""])
     lines.extend(["## Crawl coverage", "", "| Requested URL | Final URL | HTTP | Result |", "| --- | --- | --- | --- |"])
     for page in report["pages"]:
         result = f"{page['state']} ({page['detail']})" if page["detail"] else page["state"]
