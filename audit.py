@@ -372,6 +372,73 @@ class Crawler:
         return pages, len(discovered), reason
 
 
+REVIEW_GUIDE = {
+    "broken_destination": dict(
+        title="A page address returns a not-found error",
+        observation="The requested page was unavailable during the crawl. An HTTP 404 means the page was not found. An HTTP 410 means it was removed.",
+        why_it_matters="Visitors who follow a link to that address can get stuck before reaching the information or next step they expected.",
+        verify="Open the affected address. If source pages are listed, open one and follow its link to see the problem from a visitor's perspective.",
+        next_step="If the page should exist, restore it. If its content moved, update the links to point to the equivalent working page.",
+    ),
+    "redirected_link": dict(
+        title="An internal link sends visitors to a different page address",
+        observation="The crawler followed an internal link to a different address, and the final page loaded successfully.",
+        why_it_matters="A redirect can keep an old link useful. A destination that answers a different question can interrupt a visitor's next step.",
+        verify="Open a source page, read the link text in context, and check whether the final page gives visitors what the link promises.",
+        next_step="If the destination fits, link to it directly where practical. If it misses the link's intent, point the link to the right page or restore the expected page.",
+    ),
+    "redirect_loop": dict(
+        title="A page keeps redirecting without opening",
+        observation="The redirects returned to an address already visited in the same chain.",
+        why_it_matters="Visitors and search engines can get caught in the loop before reaching the content.",
+        verify="Open the starting address and check whether the browser reports too many redirects or fails to reach the intended page.",
+        next_step="Update the redirects so the starting address reaches the intended working page.",
+    ),
+    "server_error": dict(
+        title="The server failed to load a page",
+        observation="The server reported an error while trying to return this page during the crawl.",
+        why_it_matters="If the error keeps happening, visitors and search engines may be unable to access the page.",
+        verify="Open the page in a browser and try again later to see whether the error persists.",
+        next_step="If it recurs, ask the site maintainer to check the server error logs for that address and time.",
+    ),
+    "noindex": dict(
+        title="A page asks Google to keep it out of search results",
+        observation="The downloaded page or its response headers contained a noindex instruction or its equivalent.",
+        why_it_matters="When Google can read the instruction, it can keep the page out of results even if the page opens normally in a browser.",
+        verify="Decide whether this page should be discoverable in Google. With access, check its actual Google status in Search Console.",
+        next_step="Remove the instruction only if the page is intended to appear in search. Keep intentional exclusions such as thank-you pages.",
+    ),
+    "alternate_canonical": dict(
+        title="The page points search engines to a different preferred address or lists several",
+        observation="The page uses canonical tags to declare a preferred address for search. The addresses declared on this page are listed below.",
+        why_it_matters="When several pages are similar, Google may choose a different address to show in results. Pointing to the right version can be intentional.",
+        verify="Open the checked page and the declared addresses. Confirm which version should represent this content in search.",
+        next_step="If the tags conflict or point to the wrong version, designate one correct preferred address.",
+    ),
+    "missing_title": dict(
+        title="A page has no title in the HTML checked",
+        observation="The crawler found no nonempty page title in the HTML it downloaded.",
+        why_it_matters="A descriptive title helps people recognize the page in a browser tab and gives search engines a title they can use in results.",
+        verify="Open the page and read the browser tab title after it finishes loading. Some sites set it after the initial page loads.",
+        next_step="If the title is missing, add a short, specific title that describes the page.",
+    ),
+    "duplicate_title": dict(
+        title="Different pages use the same title",
+        observation="The listed pages share a page title in the HTML checked.",
+        why_it_matters="If the pages serve different purposes, the same title makes it harder for visitors to tell them apart.",
+        verify="Open the pages and check whether each answers a different question or whether they are versions of the same content.",
+        next_step="Give distinct pages descriptive titles. If they are duplicates, decide which version should represent the content before editing titles.",
+    ),
+    "call_link_review": dict(
+        title="A contact page may lack a tap-to-call link",
+        observation="The crawler found no link that opens the phone dialer in the downloaded HTML for this contact or admissions page.",
+        why_it_matters="If calling is an intended next step, mobile visitors may have to copy the number or find another route to contact the business.",
+        verify="Open the rendered page on mobile and check whether the call button or number has a phone link. Inspect it without placing a call.",
+        next_step="If calling is an intended next step and a usable link is absent, add a visible tap-to-call option.",
+    ),
+}
+
+
 def findings_for(pages):
     findings, incoming, titles = [], defaultdict(set), defaultdict(list)
     preferred = {}
@@ -383,7 +450,8 @@ def findings_for(pages):
 
     def add(rule, confidence, summary, urls, evidence, action, **details):
         findings.append(dict(rule=rule, confidence=confidence, summary=summary,
-                             urls=urls, evidence=evidence, suggested_action=action, **details))
+                             urls=urls, evidence=evidence, suggested_action=action,
+                             review=REVIEW_GUIDE[rule].copy(), **details))
 
     broken = defaultdict(set)
     for page in pages:
@@ -413,7 +481,8 @@ def findings_for(pages):
         evidence = [f"GET {target} returned HTTP {status}"]
         evidence.extend(f"Internal link observed on {source}" for source in urls)
         add("broken_destination", "high", summary, [target, *urls], evidence,
-            "Restore the page or update the links to the correct working destination.")
+            "Restore the page or update the links to the correct working destination.",
+            broken_destination={"url": target, "status": status, "source_pages": urls})
 
     for url, page in preferred.items():
         if page.noindex:
@@ -455,6 +524,51 @@ def summary_line(report):
     return f"{total} {label} ({counts['high']} high, {counts['medium']} medium, {counts['low']} low confidence)"
 
 
+def finding_evidence_lines(finding):
+    if redirect := finding.get("redirect"):
+        hops = redirect["hops"]
+        statuses = [str(hop["status"]) for hop in hops] + [str(redirect["final_status"])]
+        lines = [f"- **Linked URL** {inline(redirect['linked_url'])}",
+                 f"- **Final destination** {inline(redirect['final_url'])}",
+                 f"- **HTTP status sequence** {' → '.join(statuses)}"]
+        if len(hops) > 1:
+            lines.extend(["- **Intermediate destinations**", *(f"  - {inline(hop['to'])}" for hop in hops[:-1])])
+        return [*lines, "- **Pages containing the link in this crawl**",
+                *(f"  - {inline(url)}" for url in redirect["source_pages"])]
+    if broken := finding.get("broken_destination"):
+        lines = [f"- **Unavailable address** {inline(broken['url'])}", f"- **HTTP status** {broken['status']}"]
+        if broken["source_pages"]:
+            lines.extend(["- **Pages containing the link in this crawl**",
+                          *(f"  - {inline(url)}" for url in broken["source_pages"])])
+        return lines
+
+    rule = finding["rule"]
+    urls = finding["urls"]
+    if rule == "redirect_loop":
+        return [f"- **Starting address** {inline(urls[0])}", "- **Redirect steps observed**",
+                *(f"  - HTTP {hop['status']} · {inline(hop['from'])} → {inline(hop['to'])}"
+                  for hop in finding["evidence"])]
+
+    lines = [f"- **Page checked** {inline(urls[0])}"]
+    if len(urls) > 1:
+        lines = ["- **Pages affected**", *(f"  - {inline(url)}" for url in urls)]
+    label = {"alternate_canonical": "Preferred addresses declared in the HTML",
+             "duplicate_title": "Title shared by these pages"}.get(rule, "Evidence from the crawl")
+    return [*lines, f"- **{label}**", *(f"  - {inline(item)}" for item in finding["evidence"])]
+
+
+CRAWL_RESULTS = {
+    "html": "Page read successfully",
+    "robots": "Skipped because of crawler access rules",
+    "redirect_unchecked": "Redirect destination could not be checked",
+    "redirect_loop": "Redirected back to an address already visited",
+    "http_error": "The server returned this status instead of a page",
+    "non_html": "The address did not serve a web page",
+    "oversized": "The page was too large for the crawler to read",
+    "request_failed": "The crawler could not open this address",
+}
+
+
 def markdown_report(report):
     summary = report["summary"]
     lines = ["# SEO audit evidence", "", f"- Site: {inline(report['site'])}",
@@ -462,40 +576,26 @@ def markdown_report(report):
              f"- {summary['discovered']} discovered, {summary['considered']}/{summary['limit']} considered, {summary['html_analyzed']} unique HTML pages analyzed.",
              f"- Extra URLs resolving to an already counted HTML page: {summary['duplicate_destinations']}",
              f"- Crawl ended: {inline(summary['stop_reason'])}", "",
-             "Treat findings as candidates for review. Redirect entries cover sampled internal links that change path and reach a working HTML page. The HTTP route is observed. Whether it needs a change depends on what visitors expect from the link.",
-             "",
-             "Rank the verified findings by their likely impact on calls and admissions separately.",
-             "", "## Findings", ""]
+             "Use the confidence rating to guide your review. A server response or page instruction can be clear enough to verify while still needing context before you decide on a fix. Assess the likely effect on calls and admissions after the manual check.",
+             "", "## Findings to review", ""]
     if not report["findings"]:
         lines.extend(["No findings from the checks that completed. See coverage below.", ""])
     for finding in report["findings"]:
-        lines.extend([f"### {finding['id']} · {inline(finding['summary'])}", "",
-                      f"- **Review confidence** {finding['confidence']}"])
-        if redirect := finding.get("redirect"):
-            hops = redirect["hops"]
-            statuses = " → ".join(str(status) for status in [*(hop["status"] for hop in hops), redirect["final_status"]])
-            lines.extend([
-                f"- **Linked URL** {inline(redirect['linked_url'])}",
-                f"- **Final destination** {inline(redirect['final_url'])}",
-                f"- **HTTP status sequence** {statuses}",
-            ])
-            if len(hops) > 1:
-                lines.extend(["- **Intermediate destinations**", *(f"  - {inline(hop['to'])}" for hop in hops[:-1])])
-            lines.extend([
-                "- **Pages containing the link in this crawl**",
-                *(f"  - {inline(url)}" for url in redirect["source_pages"]),
-                "- **What to verify** Open a source page, read the link text in context, and check whether the final page gives visitors what the link promises.",
-                "- **If the destination fits** Treat the redirect as expected. Link to the final page directly where practical.",
-                "- **If the destination misses the intent** Update the link to the right page or restore the page visitors expect.",
-                "",
-            ])
-        else:
-            lines.extend([*(f"- URL: {inline(url)}" for url in finding["urls"]),
-                          *(f"- Evidence: {inline(item)}" for item in finding["evidence"]),
-                          f"- Suggested next check or fix: {inline(finding['suggested_action'])}", ""])
-    lines.extend(["## Crawl coverage", "", "| Requested URL | Final URL | HTTP | Result |", "| --- | --- | --- | --- |"])
+        review = finding.get("review") or REVIEW_GUIDE[finding["rule"]]
+        lines.extend([
+            f"### {finding['id']} · {inline(review['title'])}", "",
+            f"- **What happened** {inline(review['observation'])}",
+            *finding_evidence_lines(finding),
+            f"- **Why it might matter** {inline(review['why_it_matters'])}",
+            f"- **What to verify** {inline(review['verify'])}",
+            f"- **What to do next** {inline(review['next_step'])}",
+            f"- **Review confidence** {finding['confidence']}", "",
+        ])
+    lines.extend(["## Crawl coverage", "", "| Address checked | Address reached | HTTP status | Result |", "| --- | --- | --- | --- |"])
     for page in report["pages"]:
-        result = f"{page['state']} ({page['detail']})" if page["detail"] else page["state"]
+        result = CRAWL_RESULTS.get(page["state"], page["state"])
+        if page["detail"]:
+            result = f"{result} ({page['detail']})"
         lines.append(f"| {inline(page['url'])} | {inline(page['final_url'])} | {page['status'] or ''} | {inline(result)} |")
     return "\n".join(lines) + "\n"
 
@@ -582,7 +682,7 @@ def main(argv=None):
     progress(summary_line(report) + ".")
     if findings:
         first = findings[0]
-        progress(f"First evidence to review: {first['id']} {first['summary']} ({first['urls'][0]})")
+        progress(f"First evidence to review: {first['id']} {first['review']['title']} ({first['urls'][0]})")
     if not html_count:
         progress("No HTML pages were analyzed. See crawl coverage for the reason.")
     progress(f"Results: {folder.resolve()}")
