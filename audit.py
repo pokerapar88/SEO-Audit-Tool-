@@ -1,7 +1,9 @@
 """Collect auditable SEO evidence from a bounded sample of public HTML pages."""
 
 import argparse
+import gzip
 import heapq
+import io
 import json
 import math
 import re
@@ -18,17 +20,21 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+from xml.etree import ElementTree
+from zlib import error as ZlibError
 
 
 USER_AGENT = "SiteEvidenceAudit/1.0"
 LIMITS = (20, 50, 100, 200)
 CONFIDENCE = ("high", "medium", "low")
 MAX_BYTES = 2_000_000
+MAX_SITEMAP_DOCUMENTS = 8
 REDIRECTS = {301, 302, 303, 307, 308}
-PRIORITY = re.compile(r"\b(admissions?|contact|get[-_ ]?(help|started)|intake|treatment|programs?|locations?|insurance|inpatient|residential|outpatient|iop)\b", re.I)
+PRIORITY = re.compile(r"\b(admissions?|contacts?|get[-_ ]?(help|started)|intake|treatments?|programs?|locations?|insurance|inpatient|residential|outpatient|iop|admisi[oó]n|contacto|tratamientos?|sedes?|seguros?|ubicaci[oó]n)\b", re.I)
 CONTACT = re.compile(r"\b(admissions?|contact|get[-_ ]?(help|started)|intake)\b", re.I)
-ASSET = re.compile(r"\.(pdf|zip|jpe?g|png|gif|svg|webp|ico|css|js|xml|json|rss|txt|mp[34]|webm|woff2?|docx?|xlsx?)$", re.I)
+ASSET = re.compile(r"\.(pdf|zip|gz|jpe?g|png|gif|svg|webp|ico|css|js|xml|json|rss|txt|mp[34]|webm|woff2?|docx?|xlsx?)$", re.I)
 ACTION = re.compile(r"(?:^|/)(?:logout|log-out|logoff|sign-out|signout|unsubscribe|delete|wp-admin|wp-login\.php)(?:/|$)", re.I)
+LANDMARKS = {"header", "nav", "main", "aside", "footer"}
 
 
 def normalize_url(value):
@@ -76,7 +82,10 @@ class SiteHTML(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.title_parts = []
         self.in_title = False
-        self.hrefs = []
+        self.anchors = []
+        self.active_anchor = None
+        self.landmarks = []
+        self.nontext = None
         self.canonicals = []
         self.robots_meta = []
         self.base_href = None
@@ -85,13 +94,26 @@ class SiteHTML(HTMLParser):
     def handle_starttag(self, tag, attrs):
         attrs = {name: value or "" for name, value in attrs}
         href = attrs.get("href", "").strip()
+        if tag in LANDMARKS:
+            self.landmarks.append(tag)
+        if tag in {"script", "style"}:
+            self.nontext = tag
         if tag == "title":
             self.in_title = True
-        elif tag == "a" and href:
+        elif tag == "a":
+            self.finish_anchor()
             if href.lower().startswith("tel:"):
                 self.call_links += 1
-            elif not href.startswith("#"):
-                self.hrefs.append(href)
+            elif href and not href.startswith("#"):
+                section = self.landmarks[-1] if self.landmarks else ""
+                self.active_anchor = {
+                    "href": href, "section": section, "text": [], "alt": [],
+                    "label": attrs.get("aria-label") or attrs.get("title", ""),
+                }
+        elif tag == "img" and self.active_anchor and attrs.get("alt"):
+            self.active_anchor["alt"].append(attrs["alt"])
+        elif tag == "br" and self.active_anchor:
+            self.active_anchor["text"].append(" ")
         elif tag == "base" and href and self.base_href is None:
             self.base_href = href
         elif tag == "link" and href and "canonical" in attrs.get("rel", "").lower().split():
@@ -102,10 +124,27 @@ class SiteHTML(HTMLParser):
     def handle_endtag(self, tag):
         if tag == "title":
             self.in_title = False
+        if tag == "a":
+            self.finish_anchor()
+        if tag == self.nontext:
+            self.nontext = None
+        if tag in self.landmarks:
+            reverse_index = self.landmarks[::-1].index(tag)
+            del self.landmarks[len(self.landmarks) - reverse_index - 1:]
 
     def handle_data(self, data):
         if self.in_title:
             self.title_parts.append(data)
+        if self.active_anchor and self.nontext is None:
+            self.active_anchor["text"].append(data)
+
+    def finish_anchor(self):
+        if self.active_anchor:
+            anchor = self.active_anchor
+            fallback = anchor["label"] or " ".join(anchor["alt"])
+            label = " ".join("".join(anchor["text"]).split()) or " ".join(fallback.split())
+            self.anchors.append((anchor["href"], label, anchor["section"]))
+            self.active_anchor = None
 
 
 def noindex_directives(headers, meta):
@@ -132,6 +171,7 @@ class RobotsPolicy:
     rules: list = field(default_factory=list)
     delay: float = 0.25
     problem: str = ""
+    sitemaps: list = field(default_factory=list)
 
     def permits(self, url):
         parsed = urlsplit(url)
@@ -174,7 +214,7 @@ def matches_robot_pattern(target, parts, anchor):
 
 def parse_robots(text):
     """Apply crawler-specific groups or wildcard rules, with longest-match precedence."""
-    groups = []
+    groups, sitemaps = [], []
     agents, rules, delay = [], [], 0.25
     had_directive = False
     for line in text.lstrip("\ufeff").splitlines():
@@ -182,7 +222,9 @@ def parse_robots(text):
         key, value = key.strip().lower(), value.strip()
         if not separator:
             continue
-        if key == "user-agent" and value:
+        if key == "sitemap" and value:
+            sitemaps.append(value)
+        elif key == "user-agent" and value:
             if had_directive:
                 groups.append((agents, rules, delay))
                 agents, rules, delay, had_directive = [], [], 0.25, False
@@ -209,6 +251,7 @@ def parse_robots(text):
     return RobotsPolicy(
         [rule for _, group_rules, _ in selected for rule in group_rules],
         max((delay for _, _, delay in selected), default=0.25),
+        sitemaps=list(dict.fromkeys(sitemaps)),
     )
 
 
@@ -231,6 +274,14 @@ class Page:
     noindex: list = field(default_factory=list)
     call_links: int = 0
     links: list = field(default_factory=list)
+    link_context: list = field(default_factory=list)
+
+
+@dataclass
+class SitemapSample:
+    sources: dict = field(default_factory=dict)
+    documents: list = field(default_factory=list)
+    pending_documents: int = 0
 
 
 class Crawler:
@@ -244,13 +295,13 @@ class Crawler:
     def in_scope(self, url):
         return origin_key(url) == self.scope
 
-    def request(self, url, delay=0.25, accept="text/html,application/xhtml+xml"):
+    def request(self, url, delay=0.25, accept="text/html,application/xhtml+xml", timeout=8):
         if self.last_request is not None:
             time.sleep(max(0, delay - (time.monotonic() - self.last_request)))
         self.last_request = time.monotonic()
         request = Request(url, headers={"User-Agent": USER_AGENT, "Accept": accept})
         try:
-            return self.opener.open(request, timeout=8)
+            return self.opener.open(request, timeout=timeout)
         except HTTPError as error:
             return error
 
@@ -284,6 +335,89 @@ class Crawler:
         except (HTTPException, URLError, OSError, ValueError) as error:
             return RobotsPolicy(problem=f"robots.txt request failed ({error})")
         return RobotsPolicy(problem="robots.txt exceeded redirect limit")
+
+    def discover_sitemap(self, start):
+        sample = SitemapSample()
+        policy = self.robots(start)
+        if policy.problem:
+            return sample
+        pending = []
+        allowed = set()
+
+        def queue(base, addresses):
+            for address in addresses:
+                target = resolve(base, address)
+                if target and self.in_scope(target) and not urlsplit(target).query and target not in allowed:
+                    pending.append(target)
+                    allowed.add(target)
+
+        queue(origin(start) + "/", policy.sitemaps)
+        if not pending:
+            queue(start, ["/sitemap.xml"])
+        while pending and len(sample.documents) < MAX_SITEMAP_DOCUMENTS and not self.rate_limited:
+            url = pending.pop(0)
+            document, entries = self.read_sitemap(url)
+            if (start.startswith("https://") and document["final_url"].startswith("http://")
+                    and document["status"] is None and document["result"].startswith("Sitemap could not be read")):
+                retry_url = "https://" + document["final_url"].removeprefix("http://")
+                document, entries = self.read_sitemap(retry_url)
+                document.update(requested_url=url, retried_over_https=True)
+            sample.documents.append(document)
+            if document["result"] == "Sitemap index read":
+                queue(document["final_url"], entries)
+            elif document["result"] == "Sitemap read":
+                for address in entries:
+                    target = resolve(document["final_url"], address)
+                    if target and self.in_scope(target) and page_candidate(target):
+                        sample.sources.setdefault(target, set()).add(document["final_url"])
+        sample.pending_documents = len(pending)
+        return sample
+
+    def read_sitemap(self, url):
+        current = url
+        record = {"requested_url": url, "final_url": url, "status": None, "result": ""}
+        try:
+            for _ in range(6):
+                record.update(final_url=current, status=None)
+                policy = self.robots(current)
+                if not policy.permits(current):
+                    record["result"] = "Skipped because of crawler access rules"
+                    return record, []
+                with self.request(current, delay=policy.delay, accept="application/xml,text/xml,*/*", timeout=4) as response:
+                    record["status"] = response.code
+                    if response.code in REDIRECTS and response.headers.get("Location"):
+                        target = resolve(current, response.headers["Location"])
+                        if not target or not self.in_scope(target) or urlsplit(target).query:
+                            record["result"] = "Redirect outside sitemap scope"
+                            return record, []
+                        current = target
+                        continue
+                    if response.code == 429:
+                        self.rate_limited = True
+                    if response.code != 200:
+                        record["result"] = "Sitemap could not be opened"
+                        return record, []
+                    body = response.read(MAX_BYTES + 1)
+                    if len(body) > MAX_BYTES:
+                        record["result"] = "Sitemap exceeded the file size limit"
+                        return record, []
+                    if body.startswith(b"\x1f\x8b"):
+                        with gzip.GzipFile(fileobj=io.BytesIO(body)) as source:
+                            body = source.read(MAX_BYTES + 1)
+                    text = body.decode("utf-8-sig")
+                    if len(body) > MAX_BYTES or "<!DOCTYPE" in text or "<!ENTITY" in text:
+                        record["result"] = "Sitemap exceeded the size limit or used an unsupported XML declaration"
+                        return record, []
+                    xml = ElementTree.fromstring(text)
+                    tags = {"sitemapindex": ("Sitemap index read", "sitemap"), "urlset": ("Sitemap read", "url")}
+                    record["result"], item = tags.get(xml.tag.rsplit("}", 1)[-1], ("Unsupported sitemap format", ""))
+                    locations = xml.findall(f"{{*}}{item}/{{*}}loc") if item else []
+                    return record, [node.text.strip() for node in locations if node.text and node.text.strip()]
+        except (HTTPException, URLError, OSError, EOFError, ValueError, ElementTree.ParseError, ZlibError) as error:
+            record["result"] = f"Sitemap could not be read ({error})"
+            return record, []
+        record["result"] = "Sitemap redirect limit reached"
+        return record, []
 
     def fetch(self, url):
         page = Page(url, url)
@@ -337,6 +471,7 @@ class Crawler:
         document = SiteHTML()
         document.feed(html)
         document.close()
+        document.finish_anchor()
         base = resolve(page.final_url, document.base_href) if document.base_href else page.final_url
         base = base or page.final_url
         page.title = " ".join(" ".join(document.title_parts).split())
@@ -344,31 +479,44 @@ class Crawler:
         page.noindex = noindex_directives(headers, document.robots_meta)
         page.canonicals = list(dict.fromkeys(url for href in document.canonicals if (url := resolve(base, href))))
         page.call_links = document.call_links
-        page.links = list(dict.fromkeys(
-            target for href in document.hrefs
+        anchors = dict.fromkeys(
+            (target, text, section) for href, text, section in document.anchors
             if (target := resolve(base, href)) and self.in_scope(target) and page_candidate(target)
-        ))
+        )
+        page.links = list(dict.fromkeys(target for target, _, _ in anchors))
+        page.link_context = [{"url": target, "text": text, "section": section} for target, text, section in anchors]
 
-    def crawl(self, start, seeds, limit, progress):
-        queue, discovered, pages = [], set(), []
+    def crawl(self, start, seeds, limit, progress, sitemap=None):
+        queue, discovered, visited, pages = [], {}, set(), []
 
         def add(url, order):
-            if url not in discovered:
-                heapq.heappush(queue, (order, len(discovered), url))
-                discovered.add(url)
+            if url not in visited and (url not in discovered or order < discovered[url][0]):
+                sequence = discovered[url][1] if url in discovered else len(discovered)
+                discovered[url] = (order, sequence)
+                heapq.heappush(queue, (order, sequence, url))
 
         for url in (start, *seeds):
             add(url, 0)
+        if sitemap:
+            candidates = [url for url in sitemap.sources if url not in discovered]
+            candidates.sort(key=lambda url: not PRIORITY.search(unquote(urlsplit(url).path)))
+            for url in candidates[:max(1, min(10, limit // 4))]:
+                add(url, 1 if PRIORITY.search(unquote(urlsplit(url).path)) else 3)
         while queue and len(pages) < limit and not self.rate_limited:
-            _, _, url = heapq.heappop(queue)
+            order, sequence, url = heapq.heappop(queue)
+            if url in visited or (order, sequence) != discovered[url]:
+                continue
+            visited.add(url)
             page = self.fetch(url)
             pages.append(page)
+            priority_links = {link["url"] for link in page.link_context if PRIORITY.search(link["text"])}
             for target in page.links:
-                add(target, 1 if PRIORITY.search(unquote(urlsplit(target).path)) else 2)
+                important = target in priority_links or PRIORITY.search(unquote(urlsplit(target).path))
+                add(target, 2 if important else 4)
             if len(pages) == 1 or len(pages) % 5 == 0 or not queue or len(pages) == limit:
                 progress(f"      Considered {len(pages)}/{limit} URLs ({len(discovered)} discovered)")
 
-        reason = "Server rate limit (HTTP 429)" if self.rate_limited else "URL limit reached" if queue else "Discovered queue exhausted"
+        reason = "Server rate limit (HTTP 429)" if self.rate_limited else "URL limit reached" if len(discovered) > len(visited) else "Discovered queue exhausted"
         return pages, len(discovered), reason
 
 
@@ -386,6 +534,13 @@ REVIEW_GUIDE = {
         why_it_matters="A redirect can keep an old link useful. A destination that answers a different question can interrupt a visitor's next step.",
         verify="Open a source page, read the link text in context, and check whether the final page gives visitors what the link promises.",
         next_step="If the destination fits, link to it directly where practical. If it misses the link's intent, point the link to the right page or restore the expected page.",
+    ),
+    "sitemap_redirect": dict(
+        title="An address listed in the sitemap redirects",
+        observation="The sitemap lists the original address. It sends the crawler to another address that loads successfully.",
+        why_it_matters="The sitemap is a list of addresses suggested for search. Listing the preferred address directly makes that list clearer.",
+        verify="Open the listed address and decide whether the final page is the preferred replacement. A temporary redirect may be intentional.",
+        next_step="If the change is permanent and the final address is the preferred version, list the final address in the sitemap.",
     ),
     "redirect_loop": dict(
         title="A page keeps redirecting without opening",
@@ -439,32 +594,48 @@ REVIEW_GUIDE = {
 }
 
 
-def findings_for(pages):
-    findings, incoming, titles = [], defaultdict(set), defaultdict(list)
+def findings_for(pages, sitemap_sources=None):
+    sitemap_sources = sitemap_sources or {}
+    findings, incoming, anchors, titles = [], defaultdict(set), defaultdict(set), defaultdict(list)
     preferred = {}
     for page in pages:
         for link in page.links:
             incoming[link].add(page.final_url)
+        for link in page.link_context:
+            anchors[link["url"]].add((page.final_url, link["text"], link["section"]))
         if page.state == "html":
             preferred.setdefault(page.final_url, page)
 
-    def add(rule, confidence, summary, urls, evidence, action, **details):
+    def add(rule, confidence, summary, urls, evidence, action, *, original_urls=None, **details):
+        originals = sorted(set(original_urls or urls[:1]))
+        link_examples = [
+            {"linked_url": url, "source_page": source, "text": label, "section": section}
+            for url in originals for source, label, section in sorted(anchors[url])
+        ]
+        sitemap_entries = [{"url": url, "sitemaps": sorted(sitemap_sources[url])}
+                           for url in originals if url in sitemap_sources]
         findings.append(dict(rule=rule, confidence=confidence, summary=summary,
                              urls=urls, evidence=evidence, suggested_action=action,
-                             review=REVIEW_GUIDE[rule].copy(), **details))
+                             review=REVIEW_GUIDE[rule].copy(), link_examples=link_examples,
+                             sitemap_entries=sitemap_entries, **details))
 
     broken = defaultdict(set)
     for page in pages:
         if page.state == "http_error" and page.status in {404, 410}:
-            broken[page.final_url, page.status].update(incoming[page.url])
-        elif (page.state == "html" and page.redirects and incoming[page.url]
-              and urlsplit(page.url).path.rstrip("/") != urlsplit(page.final_url).path.rstrip("/")):
+            broken[page.final_url, page.status].add(page.url)
+        elif page.state == "html" and page.redirects:
             sources = sorted(incoming[page.url])
+            changed_path = urlsplit(page.url).path.rstrip("/") != urlsplit(page.final_url).path.rstrip("/")
+            linked = sources and changed_path
+            if not linked and page.url not in sitemap_sources:
+                continue
             evidence = [f"HTTP {hop['status']}: {hop['from']} → {hop['to']}" for hop in page.redirects]
             evidence.extend(f"Internal link observed on {source}" for source in sources)
-            add("redirected_link", "medium", "Internal link redirects to a different page path",
+            rule = "redirected_link" if linked else "sitemap_redirect"
+            summary = "Internal link redirects to a different page path" if linked else "Sitemap URL redirects to another address"
+            add(rule, "medium", summary,
                 list(dict.fromkeys([page.url, page.final_url, *sources])), evidence,
-                "Check the link text and surrounding content on the source pages. If the final page fulfills the same purpose, link to it directly where practical. Otherwise, send visitors to the page they expect.",
+                REVIEW_GUIDE[rule]["next_step"],
                 redirect={"linked_url": page.url, "final_url": page.final_url, "final_status": page.status,
                           "source_pages": sources, "hops": page.redirects})
         elif page.state == "redirect_loop":
@@ -473,15 +644,16 @@ def findings_for(pages):
         elif page.state == "http_error" and page.status is not None and page.status >= 500:
             add("server_error", "medium", f"Server returned HTTP {page.status}", [page.final_url],
                 [f"GET {page.final_url} returned HTTP {page.status}"],
-                "Retry in a browser and investigate server logs if the error persists.")
+                "Retry in a browser and investigate server logs if the error persists.", original_urls=[page.url])
 
-    for (target, status), sources in broken.items():
-        urls = sorted(sources)
+    for (target, status), originals in broken.items():
+        urls = sorted(set().union(*(incoming[url] for url in originals)))
         summary = f"Internal link resolves to HTTP {status}" if urls else f"Checked URL returns HTTP {status}"
         evidence = [f"GET {target} returned HTTP {status}"]
         evidence.extend(f"Internal link observed on {source}" for source in urls)
         add("broken_destination", "high", summary, [target, *urls], evidence,
             "Restore the page or update the links to the correct working destination.",
+            original_urls=originals,
             broken_destination={"url": target, "status": status, "source_pages": urls})
 
     for url, page in preferred.items():
@@ -514,7 +686,8 @@ def findings_for(pages):
 
 
 def inline(value):
-    return escape(str(value).replace("\n", " ").replace("\r", " ")).replace("|", "&#124;").replace("`", "&#96;")
+    text = escape(str(value).replace("\n", " ").replace("\r", " "))
+    return text.translate(str.maketrans({"|": "&#124;", "`": "&#96;", "[": "&#91;", "]": "&#93;", "*": "&#42;"}))
 
 
 def summary_line(report):
@@ -528,13 +701,16 @@ def finding_evidence_lines(finding):
     if redirect := finding.get("redirect"):
         hops = redirect["hops"]
         statuses = [str(hop["status"]) for hop in hops] + [str(redirect["final_status"])]
-        lines = [f"- **Linked URL** {inline(redirect['linked_url'])}",
+        origin_label = "Linked URL" if finding["rule"] == "redirected_link" else "Listed URL"
+        lines = [f"- **{origin_label}** {inline(redirect['linked_url'])}",
                  f"- **Final destination** {inline(redirect['final_url'])}",
                  f"- **HTTP status sequence** {' → '.join(statuses)}"]
         if len(hops) > 1:
             lines.extend(["- **Intermediate destinations**", *(f"  - {inline(hop['to'])}" for hop in hops[:-1])])
-        return [*lines, "- **Pages containing the link in this crawl**",
-                *(f"  - {inline(url)}" for url in redirect["source_pages"])]
+        if redirect["source_pages"]:
+            lines.extend(["- **Pages containing the link in this crawl**",
+                          *(f"  - {inline(url)}" for url in redirect["source_pages"])])
+        return lines
     if broken := finding.get("broken_destination"):
         lines = [f"- **Unavailable address** {inline(broken['url'])}", f"- **HTTP status** {broken['status']}"]
         if broken["source_pages"]:
@@ -555,6 +731,40 @@ def finding_evidence_lines(finding):
     label = {"alternate_canonical": "Preferred addresses declared in the HTML",
              "duplicate_title": "Title shared by these pages"}.get(rule, "Evidence from the crawl")
     return [*lines, f"- **{label}**", *(f"  - {inline(item)}" for item in finding["evidence"])]
+
+
+def link_and_sitemap_lines(finding):
+    lines = []
+    examples = finding.get("link_examples", [])
+    if examples:
+        prioritized = sorted(examples, key=lambda link: (not PRIORITY.search(link["text"]), not link["text"],
+                                                          link["section"] != "main"))
+        representative = {}
+        for link in prioritized:
+            signature = link["linked_url"], link["text"], link["section"]
+            representative.setdefault(signature, link)
+        shown = list(representative.values())[:8]
+        lines.append("- **Link text and where it appeared**")
+        for link in shown:
+            text = f'“{inline(link["text"])}”' if link["text"] else "No readable link text in the HTML checked"
+            section = f" ({inline(link['section'])})" if link["section"] else ""
+            lines.append(f"  - {text} on {inline(link['source_page'])}{section} → {inline(link['linked_url'])}")
+        if len(examples) > len(shown):
+            lines.append(f"  - {len(examples) - len(shown)} more occurrences are available in audit.json.")
+    if entries := finding.get("sitemap_entries"):
+        lines.append("- **Addresses listed in the sitemap**")
+        for entry in entries:
+            for sitemap in entry["sitemaps"]:
+                lines.append(f"  - {inline(entry['url'])} listed in {inline(sitemap)}")
+        sitemap_tip = {
+            "redirected_link": "If the final page is the preferred address, list it directly in the sitemap.",
+            "broken_destination": "Remove the unavailable address or list its equivalent working replacement.",
+            "noindex": "If the exclusion is intentional, remove this address from the sitemap.",
+            "alternate_canonical": "List the preferred address once you have verified which one should represent the content.",
+        }.get(finding["rule"])
+        if sitemap_tip:
+            lines.append(f"- **Sitemap next step** {sitemap_tip}")
+    return lines
 
 
 CRAWL_RESULTS = {
@@ -586,11 +796,25 @@ def markdown_report(report):
             f"### {finding['id']} · {inline(review['title'])}", "",
             f"- **What happened** {inline(review['observation'])}",
             *finding_evidence_lines(finding),
+            *link_and_sitemap_lines(finding),
             f"- **Why it might matter** {inline(review['why_it_matters'])}",
             f"- **What to verify** {inline(review['verify'])}",
             f"- **What to do next** {inline(review['next_step'])}",
             f"- **Review confidence** {finding['confidence']}", "",
         ])
+    if sitemap := report.get("sitemap"):
+        documents = sitemap["documents"]
+        lines.extend(["## Sitemap coverage", "",
+                      f"- Considered {sitemap['urls_considered']} of {sitemap['listed_urls']} in-scope page addresses found in the sitemap documents read. See crawl coverage for the result of each attempt."])
+        if sitemap["pending_documents"]:
+            lines.append(f"- {sitemap['pending_documents']} discovered sitemap documents were not opened in this run.")
+        for document in documents:
+            http = f" (HTTP {document['status']})" if document["status"] is not None else ""
+            retry = f" · Retried as {inline(document['final_url'])}" if document.get("retried_over_https") else ""
+            lines.append(f"- {inline(document['requested_url'])}{retry} · {inline(document['result'])}{http}")
+        if not documents:
+            lines.append("- No sitemap document was opened for this run.")
+        lines.append("")
     lines.extend(["## Crawl coverage", "", "| Address checked | Address reached | HTTP status | Result |", "| --- | --- | --- | --- |"])
     for page in report["pages"]:
         result = CRAWL_RESULTS.get(page["state"], page["state"])
@@ -647,10 +871,11 @@ def main(argv=None):
 
     started = datetime.now(timezone.utc)
     progress(f"\n[1/4] Planning the crawl for {start} (up to {limit} URLs)")
-    progress("[2/4] Checking robots.txt and reading public HTML pages and internal links")
-    pages, discovered, reason = crawler.crawl(start, seeds, limit, progress)
+    progress("[2/4] Checking robots.txt and sitemaps, then reading public pages and links")
+    sitemap = crawler.discover_sitemap(start)
+    pages, discovered, reason = crawler.crawl(start, seeds, limit, progress, sitemap)
     progress("[3/4] Evaluating SEO signals and grouping related evidence")
-    findings = findings_for(pages)
+    findings = findings_for(pages, sitemap.sources)
     counts = Counter(finding["confidence"] for finding in findings)
     html_count = len({page.final_url for page in pages if page.state == "html"})
     duplicates = sum(page.state == "html" for page in pages) - html_count
@@ -662,6 +887,9 @@ def main(argv=None):
             "confidence": {level: counts[level] for level in CONFIDENCE},
         },
         "findings": findings, "pages": [asdict(page) for page in pages],
+        "sitemap": {"documents": sitemap.documents, "listed_urls": len(sitemap.sources),
+                    "urls_considered": sum(page.url in sitemap.sources for page in pages),
+                    "pending_documents": sitemap.pending_documents},
     }
 
     progress("[4/4] Writing report.md and audit.json")
@@ -679,6 +907,8 @@ def main(argv=None):
     if duplicates:
         progress(f"{duplicates} URLs resolved to HTML pages already counted.")
     progress(f"{len(pages)}/{limit} URLs considered; {discovered} discovered. {reason}.")
+    if sitemap.documents:
+        progress(f"Sitemap cross-check: {report['sitemap']['urls_considered']} of {report['sitemap']['listed_urls']} listed page URLs considered.")
     progress(summary_line(report) + ".")
     if findings:
         first = findings[0]
